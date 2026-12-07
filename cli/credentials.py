@@ -240,6 +240,24 @@ def main(argv=None):
         command.add_argument('--credentials', type=Path, default=DEFAULT_CREDENTIALS,
                              help='Credential JSON (default: .local/credentials.json in the dist-tools checkout)')
     args = parser.parse_args(argv)
+    progress_active = False
+
+    def show_progress(message, *, done=False):
+        nonlocal progress_active
+        refresh = not done and sys.stderr.isatty() and os.environ.get('TERM') != 'dumb'
+        if refresh:
+            try:
+                columns = os.get_terminal_size(sys.stderr.fileno()).columns or 80
+            except OSError:
+                columns = 80
+            # Leave the last column free so long names do not wrap.
+            width = max(0, columns - 1)
+            if len(message) > width:
+                message = message[:max(0, width - 3)] + '...'[:width]
+        prefix = '\r\x1b[K' if progress_active else ''
+        print(prefix + message, end='' if refresh else '\n', file=sys.stderr, flush=True)
+        progress_active = refresh
+
     try:
         if args.operation in ('create', 'renew'):
             if args.operation == 'create' and args.credentials.exists():
@@ -273,6 +291,8 @@ def main(argv=None):
                 source = read_source(stream)
         else:
             source = read_source(sys.stdin)
+        if args.operation == 'sync' and not args.dry_run:
+            show_progress('Validating Apple signing credentials...')
         metadata = inspect(source)
         report = {'inspection': metadata}
         if args.operation == 'inspect':
@@ -287,29 +307,36 @@ def main(argv=None):
             print(json.dumps(report, indent=2))
             return 0
         results = []
-        for repo in targets:
+        for index, repo in enumerate(targets, start=1):
+            progress = f'[{index}/{len(targets)}] {repo}'
             completed = []
             try:
                 for kind, values in (('secret', secrets), ('variable', variables)):
                     for name, value in values.items():
+                        show_progress(f'{progress} updating {kind} {name}...')
                         run(['gh', kind, 'set', name, '--repo', repo], data=value.encode())
                         completed.append(name)
                 results.append({'repository': repo, 'status': 'updated'})
+                show_progress(f'{progress} updated.', done=index == len(targets))
             except CredentialError as error:
+                show_progress(f'{progress} failed while updating {kind} {name}. {error}', done=True)
                 results.append({'repository': repo, 'status': 'failed', 'completed': completed,
                                 'message': f'{error} Partial updates are possible; correct the failure and rerun.'})
         report['results'] = results
         print(json.dumps(report, indent=2))
         return 1 if any(result['status'] == 'failed' for result in results) else 0
     except EOFError:
-        print('Input cancelled.', file=sys.stderr)
+        show_progress('Input cancelled.', done=True)
         return 1
     except CredentialError as error:
-        print(str(error), file=sys.stderr)
+        show_progress(str(error), done=True)
         return 1
     except (OSError, ValueError, KeyError, TypeError):
-        print('Unable to read or update credentials. Check the input files and their permissions.', file=sys.stderr)
+        show_progress('Unable to read or update credentials. Check the input files and their permissions.', done=True)
         return 1
+    finally:
+        if progress_active:
+            print('\r\x1b[K', end='', file=sys.stderr, flush=True)
 
 
 if __name__ == '__main__':

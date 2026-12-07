@@ -79,11 +79,29 @@ if (args.includes(process.env.FAIL_REPO || 'no-match')) { console.error('secret-
 `);
 chmodSync(gh, 0o755);
 let counter = 0;
-function run(operation, extra = [], credentials = source, env = {}, config = ['example-owner/first', 'example-owner/second']) {
+function run(operation, extra = [], credentials = source, { terminalColumns, ...env } = {}, config = ['example-owner/first', 'example-owner/second']) {
   const log = join(work, `gh-${++counter}.jsonl`);
   const file = join(checkout, 'repositories.yaml');
   writeFileSync(file, typeof config === 'string' ? config : 'repositories:\n' + config.map(repo => '  - ' + JSON.stringify(repo)).join('\n') + '\n');
-  const result = spawnSync('python3', [join(checkout, 'bin/dist-tools'), 'apple', 'credentials', operation, ...extra], {
+  const args = [join(checkout, 'bin/dist-tools'), 'apple', 'credentials', operation, ...extra];
+  if (terminalColumns) {
+    args.unshift('-c', `import errno, fcntl, os, pty, struct, subprocess, sys, termios
+master, terminal = pty.openpty()
+fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack('HHHH', 24, int(sys.argv[1]), 0, 0))
+with subprocess.Popen([sys.executable, *sys.argv[2:]], stderr=terminal) as child:
+    os.close(terminal)
+    try:
+        while chunk := os.read(master, 4096):
+            sys.stderr.buffer.write(chunk)
+    except OSError as error:
+        if error.errno != errno.EIO:
+            raise
+    finally:
+        os.close(master)
+    raise SystemExit(child.wait())
+`, String(terminalColumns));
+  }
+  const result = spawnSync('python3', args, {
     input: typeof credentials === 'string' ? credentials : JSON.stringify(credentials), encoding: 'utf8', cwd: unrelated,
     env: { ...process.env, PATH: bin + delimiter + process.env.PATH, FAKE_GH_LOG: log, ...env }, timeout: 15_000,
   });
@@ -122,6 +140,7 @@ test('dry run validates the source and lists targets/names with zero GitHub call
   assert.equal(report.targets.length, 2);
   assert.ok(report.secret_names.includes('MACOS_CODE_SIGN_P12_PASSWORD'));
   assert.deepEqual(result.calls, []);
+  assert.equal(result.stderr, '');
   assert.doesNotMatch(result.stdout, /synthetic-password|notary-secret-sentinel|TESTTEAM01|test@example/);
 });
 
@@ -172,6 +191,33 @@ test('sync without flags uses the checkout config from any working directory and
   assert.deepEqual(report.targets, ['example-owner/first', 'example-owner/second']);
   assert.deepEqual(report.results, report.targets.map(repository => ({ repository, status: 'updated' })));
   assert.deepEqual([...new Set(result.calls.map(call => call.args.at(-1)))], report.targets);
+  assert.match(result.stderr, /^Validating Apple signing credentials\.\.\./);
+  assert.match(result.stderr, /\[1\/2\] example-owner\/first updating secret MACOS_CODE_SIGN_P12_BASE64/);
+  assert.match(result.stderr, /\[1\/2\] example-owner\/first updated\.\n\[2\/2\] example-owner\/second updating/);
+  assert.match(result.stderr, /\[2\/2\] example-owner\/second updated\.\n$/);
+  assert.doesNotMatch(result.stderr, /[\r\x1b]/);
+  assert.doesNotMatch(result.stderr, /synthetic-password|notary-secret-sentinel|TESTTEAM01|test@example/);
+});
+
+test('sync refreshes one line on a terminal and fits progress within its width', () => {
+  const terminalColumns = 64;
+  const result = run('sync', [], source, { terminalColumns, TERM: 'xterm' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).results.map(repo => repo.status), ['updated', 'updated']);
+  const frames = result.stderr.replaceAll('\r\n', '\n').split('\r\x1b[K');
+  assert.equal(frames[0], 'Validating Apple signing credentials...');
+  assert.match(frames[1], /^\[1\/2\] example-owner\/first updating secret MACOS_CODE_SIGN_.*\.\.\.$/);
+  assert.equal(frames[1].length, terminalColumns - 1);
+  assert.ok(frames.slice(0, -1).every(frame => !frame.includes('\n') && frame.length < terminalColumns));
+  assert.equal(frames.at(-1), '[2/2] example-owner/second updated.\n');
+});
+
+test('sync clears terminal progress before printing a credential error', () => {
+  const result = run('sync', [], { ...source, MACOS_CODE_SIGN_P12_BASE64: expired }, { terminalColumns: 80, TERM: 'xterm' });
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr.replaceAll('\r\n', '\n'),
+    'Validating Apple signing credentials...\r\x1b[KSigning certificate is expired or not yet valid; no writes performed.\n');
+  assert.deepEqual(result.calls, []);
 });
 
 test('missing config explains setup and performs no GitHub calls', () => {
@@ -194,6 +240,8 @@ test('sync sends secrets over stdin, reports partial failure, and supports rerun
   assert.equal(failed.status, 1);
   assert.deepEqual(JSON.parse(failed.stdout).results.map(x => x.status), ['failed', 'updated']);
   assert.match(JSON.parse(failed.stdout).results[0].message, /Check gh authentication and repository access/);
+  assert.match(failed.stderr, /\[1\/2\] example-owner\/first failed while updating secret MACOS_CODE_SIGN_P12_BASE64/);
+  assert.match(failed.stderr, /\[2\/2\] example-owner\/second updated\./);
   assert.doesNotMatch(failed.stdout + failed.stderr, /secret-sentinel/);
   const retry = run('sync', []);
   const again = run('sync', []);
